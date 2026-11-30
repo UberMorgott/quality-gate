@@ -24,11 +24,12 @@ if (-not ('QGateHarmony' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 
 $msArgs = @($Project, '-t:ResolveReferences', '-getProperty:TargetPath', '-getItem:ReferencePath',
     '-getItem:_MSBuildProjectReferenceExistent', '-p:BuildProjectReferences=false', '-nologo')
 if ($Tfm) { $msArgs += "-p:TargetFramework=$Tfm" }
-$raw = (& dotnet msbuild @msArgs 2>&1 | Out-String)
+$msOut = & dotnet msbuild @msArgs 2>&1
+$raw = ($msOut | Where-Object { $_ -is [string] } | Out-String)
 $info = if ($LASTEXITCODE -eq 0) { try { $raw | ConvertFrom-Json } catch { $null } }
 if (-not $info -or -not (Test-Path -LiteralPath $info.Properties.TargetPath)) {
     "harmony: could not resolve the built assembly and its references"
-    ($raw -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5)
+    (($msOut | Out-String) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5)
     exit 1
 }
 $mod = $info.Properties.TargetPath

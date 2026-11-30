@@ -154,11 +154,42 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
     // Failed lookups whose result was stored (local/field/return): a probe if null-checked where read.
     List<(string Msg, string Sink)> stored;
     List<(string From, string To)> sinkLinks;
+    List<(int MethodRow, string FromSink, string ToSink, int CallInsIdx)> condSinkLinks;
     Dictionary<string, List<string>> returnCallSites;
     HashSet<string> escapedReturns, poisonedSinks;
     int callSiteId;
     HashSet<string> checkedSinks;
+    HashSet<string> writtenOutsideCtor, fieldAddrTaken;
+    bool wocAll;
+    HashSet<int> ldftnMethods;
+    Dictionary<string, HashSet<int>> fieldWriters;
+    Dictionary<int, (HashSet<string> Writes, List<int> DirectCalls, bool HasExternalCall)> methodEffects;
+    Dictionary<int, List<(int CallerRow, int InsIdx)>> methodRefSites;
+    Dictionary<int, (Dictionary<string, (int LocIdx, int InsIdx)> Defs, Dictionary<int, HashSet<int>> Uses)> methodLocInfo;
+    Dictionary<string, List<(int MethodRow, HashSet<int> Uses)>> fieldUseMethods;
+    Dictionary<(OpCode, int, bool, int), bool> paramNullCache;
+    Dictionary<(OpCode, int, int), bool> retNullCache;
+    Dictionary<(int Row, string Field), bool> mayWriteCache;
+    Dictionary<int, MethodCfg> cfgCache;
     int nChecked, nDynamic, nComputed, nUnloaded;
+
+    sealed class MethodCfg
+    {
+        public int Row;
+        public MethodDefinition Md;
+        public List<Ins> Ins;
+        public HashSet<int> Targets;
+        public Dictionary<int, int> OffToIdx;
+        public List<int>[] Succ;
+        public int[] InDeg;
+        public Dictionary<(int, int), HashSet<int>> NonNullLocEdge;
+        public Dictionary<(int, int), HashSet<string>> NonNullFieldEdge;
+        public Dictionary<string, string> SafeFieldReceiver;
+        public Dictionary<string, int> NullBit;
+        public Dictionary<(int, int), ulong> EdgeBlockMask;
+        public Dictionary<(int, int), ulong> EdgeSetMask;
+        public ulong[] NodeClearMask;
+    }
 
     // mods[0..own) are this repository's assemblies: their findings fail. The rest are other
     // assemblies checked against the same references (qgate.json harmony.assemblies) -- not
@@ -333,35 +364,30 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
         oks = new();
         stored = new();
         sinkLinks = new();
+        condSinkLinks = new();
         returnCallSites = new();
         escapedReturns = new(StringComparer.Ordinal);
         poisonedSinks = new(StringComparer.Ordinal);
         callSiteId = 0;
         checkedSinks = new();
+        writtenOutsideCtor = new(StringComparer.Ordinal);
+        fieldAddrTaken = new(StringComparer.Ordinal);
+        wocAll = false;
+        ldftnMethods = new();
+        fieldWriters = new(StringComparer.Ordinal);
+        methodEffects = new();
+        methodRefSites = new();
+        methodLocInfo = new();
+        fieldUseMethods = new(StringComparer.Ordinal);
+        paramNullCache = new();
+        retNullCache = new();
+        mayWriteCache = new();
+        cfgCache = new();
         nChecked = nDynamic = nComputed = nUnloaded = 0;
         CheckAttributes();
         guards = PrepareGuards();
         CheckIL();
-        bool pgrew = true;
-        while (pgrew)
-        {
-            pgrew = false;
-            foreach (var (from, to) in sinkLinks)
-                if (poisonedSinks.Contains(to) && poisonedSinks.Add(from)) pgrew = true;
-            foreach (var (retKey, sites) in returnCallSites)
-                if (sites.Any(s => poisonedSinks.Contains(s)) && poisonedSinks.Add(retKey)) pgrew = true;
-        }
-        checkedSinks.ExceptWith(poisonedSinks);
-        bool grew = true;
-        while (grew)
-        {
-            grew = false;
-            foreach (var (from, to) in sinkLinks)
-                if (checkedSinks.Contains(to) && !poisonedSinks.Contains(from) && checkedSinks.Add(from)) grew = true;
-            foreach (var (retKey, sites) in returnCallSites)
-                if (!escapedReturns.Contains(retKey) && !poisonedSinks.Contains(retKey)
-                    && sites.Count > 0 && sites.All(s => checkedSinks.Contains(s)) && checkedSinks.Add(retKey)) grew = true;
-        }
+        if (stored.Count > 0) ResolveStoredProbes();
         foreach (var (msg, sink) in stored) (checkedSinks.Contains(sink) ? probes : fails).Add(msg);
     }
 
@@ -709,6 +735,16 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
     static bool BranchOnValue(OpCode op) =>
         op == OpCodes.Brtrue || op == OpCodes.Brtrue_S || op == OpCodes.Brfalse || op == OpCodes.Brfalse_S;
 
+    static bool IsKnownNullEquality(string parent, string name, out bool isEq)
+    {
+        isEq = name == "op_Equality";
+        if (!isEq && name != "op_Inequality") return false;
+        return parent is "System.Type" or "System.Reflection.MethodBase" or "System.Reflection.MethodInfo"
+            or "System.Reflection.FieldInfo" or "System.Reflection.PropertyInfo" or "System.Reflection.MemberInfo"
+            or "System.Reflection.ConstructorInfo" or "System.Delegate" or "System.MulticastDelegate"
+            or "System.String" or "UnityEngine.Object";
+    }
+
     // The value just pushed is tested against null at k: `x?.`, `x ?? y`, `if (x != null)`.
     bool NullCheckAt(List<Ins> ins, int k)
     {
@@ -721,14 +757,39 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
         if (op != OpCodes.Ldnull) return false;
         if (next == OpCodes.Ceq || next == OpCodes.Cgt_Un || next == OpCodes.Beq || next == OpCodes.Beq_S
             || next == OpCodes.Bne_Un || next == OpCodes.Bne_Un_S) return true;
-        return next == OpCodes.Call && Callee(mod.R, Tok(ins[k + 1].Arg)).Name is "op_Equality" or "op_Inequality";
+        if (next != OpCodes.Call) return false;
+        var c = Callee(mod.R, Tok(ins[k + 1].Arg));
+        return IsKnownNullEquality(c.Parent, c.Name, out _);
     }
 
-    // Build CFG successors (including switch and exception handler edges) and offset map for `ins`.
-    static (Dictionary<int, int> OffToIdx, List<int>[] Succ) BuildCfg(MethodBodyBlock body, List<Ins> ins)
+    bool IsCompilerGenerated(TypeDefinition td)
+    {
+        for (int g = 0; g < 8; g++)
+        {
+            if (Has(mod.R, td.GetCustomAttributes(), "System.Runtime.CompilerServices.CompilerGeneratedAttribute")) return true;
+            var d = td.GetDeclaringType();
+            if (d.IsNil) return false;
+            td = mod.R.GetTypeDefinition(d);
+        }
+        return false;
+    }
+
+    bool IsCompilerGenerated(MethodDefinition md) =>
+        Has(mod.R, md.GetCustomAttributes(), "System.Runtime.CompilerServices.CompilerGeneratedAttribute");
+
+    string LocalFieldName(int tokVal)
+    {
+        var fh = Tok(tokVal);
+        return fh.Kind == HandleKind.FieldDefinition ? mod.R.GetString(mod.R.GetFieldDefinition((FieldDefinitionHandle)fh).Name) : null;
+    }
+
+    // Build CFG successors (including switch, exception handler edges, iterator state-machine
+    // transitions, and constant-bool short-circuit trampolines) plus offset map and in-degrees.
+    (Dictionary<int, int> OffToIdx, List<int>[] Succ, int[] InDeg) BuildCfg(MethodBodyBlock body, List<Ins> ins, HashSet<int> targets, MethodDefinition? md = null)
     {
         var offToIdx = new Dictionary<int, int>(ins.Count);
         for (int idx = 0; idx < ins.Count; idx++) offToIdx[ins[idx].Off] = idx;
+        int BrTarget(int b) => b + 1 < ins.Count && offToIdx.TryGetValue(ins[b + 1].Off + ins[b].Arg, out var t) ? t : -1;
         var succ = new List<int>[ins.Count];
         for (int j = 0; j < ins.Count; j++)
         {
@@ -738,7 +799,8 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
             if (fall && j + 1 < ins.Count) list.Add(j + 1);
             if (jop.OperandType is OperandType.ShortInlineBrTarget or OperandType.InlineBrTarget)
             {
-                if (j + 1 < ins.Count && offToIdx.TryGetValue(ins[j + 1].Off + ins[j].Arg, out int t)) list.Add(t);
+                int t = BrTarget(j);
+                if (t >= 0) list.Add(t);
             }
             else if (ins[j].Switch != null)
             {
@@ -749,12 +811,132 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
                     list.Add(ht);
             succ[j] = list;
         }
-        return (offToIdx, succ);
+        // Compiler-generated IEnumerator.MoveNext() dispatches on `this.<>1__state`: entry starts
+        // at state 0, and state k >= 1 is only reachable after a `yield return` stores k into <>1__state.
+        if (md is MethodDefinition m && ins.Count > 5 && mod.R.GetString(m.Name) == "MoveNext"
+            && IsCompilerGenerated(mod.R.GetTypeDefinition(m.GetDeclaringType()))
+            && ins[0].Op == OpCodes.Ldarg_0 && ins[1].Op == OpCodes.Ldfld && LocalFieldName(ins[1].Arg) == "<>1__state")
+        {
+            int stateTok = ins[1].Arg;
+            int stateLoc = Loc(ins[2], true);
+            int swIdx = -1;
+            int lim = Math.Min(ins.Count, 12);
+            for (int j = 2; j < lim; j++)
+            {
+                if (ins[j].Switch != null && (j == 2 || (stateLoc >= 0 && Loc(ins[j - 1], false) == stateLoc)))
+                {
+                    swIdx = j;
+                    break;
+                }
+            }
+            if (swIdx >= 0 && ins[swIdx].Switch is int[] sw && sw.Length > 1 && offToIdx.TryGetValue(sw[0], out int s0))
+            {
+                var swList = new List<int>(2);
+                if (swIdx + 1 < ins.Count) swList.Add(swIdx + 1);
+                swList.Add(s0);
+                foreach (var er in body.ExceptionRegions)
+                    if (ins[swIdx].Off >= er.TryOffset && ins[swIdx].Off < er.TryOffset + er.TryLength && offToIdx.TryGetValue(er.HandlerOffset, out int ht))
+                        swList.Add(ht);
+                succ[swIdx] = swList;
+                for (int w = 1; w < ins.Count; w++)
+                    if (ins[w].Op == OpCodes.Stfld && ins[w].Arg == stateTok && !targets.Contains(ins[w].Off)
+                        && Ldc(ins[w - 1]) is int stNum && stNum >= 1 && stNum < sw.Length
+                        && offToIdx.TryGetValue(sw[stNum], out int resumeIdx))
+                        succ[w].Add(resumeIdx);
+            }
+            else
+            {
+                // Single-yield (brfalse/beq) or unmodeled iterator dispatch: keep entry conservative
+                // and connect every yield state store (k >= 1 or unknown) to its resume target (or 0)
+                // so post-yield writes/derefs remain reachable after `yield return`.
+                int state1Target = -1;
+                int lim1 = Math.Min(ins.Count, 20);
+                for (int j = 2; j + 2 < lim1; j++)
+                {
+                    if (stateLoc >= 0 && Loc(ins[j], false) == stateLoc && ins[j + 1].Op == OpCodes.Ldc_I4_1)
+                    {
+                        var op2 = ins[j + 2].Op;
+                        if (op2 == OpCodes.Beq || op2 == OpCodes.Beq_S) { state1Target = BrTarget(j + 2); break; }
+                        if (op2 == OpCodes.Bne_Un || op2 == OpCodes.Bne_Un_S) { state1Target = j + 3 < ins.Count ? j + 3 : -1; break; }
+                        if (op2 == OpCodes.Sub && j + 3 < ins.Count && (ins[j + 3].Op == OpCodes.Brfalse || ins[j + 3].Op == OpCodes.Brfalse_S))
+                        { state1Target = BrTarget(j + 3); break; }
+                    }
+                }
+                for (int w = 1; w < ins.Count; w++)
+                {
+                    if (ins[w].Op != OpCodes.Stfld || ins[w].Arg != stateTok) continue;
+                    int? stNum = !targets.Contains(ins[w].Off) ? Ldc(ins[w - 1]) : null;
+                    if (stNum is int k && k <= 0) continue; // -1 (running) / -2 (completed) do not resume
+                    int resume = stNum == 1 && state1Target >= 0 ? state1Target : 0;
+                    if (!succ[w].Contains(resume)) succ[w].Add(resume);
+                }
+            }
+        }
+        // Short-circuit `||` / `&&` and ternary-null trampolines: a literal `0`/`1` or `null`
+        // flowing directly into a branch (or known reference-null `==`/`!=` + branch) determines the
+        // exact branch direction so the constant side never leaks into the opposite branch.
+        for (int j = 0; j < ins.Count; j++)
+        {
+            bool isNull = ins[j].Op == OpCodes.Ldnull;
+            if (!isNull && ins[j].Op != OpCodes.Ldc_I4_0 && ins[j].Op != OpCodes.Ldc_I4_1) continue;
+            int c = ins[j].Op == OpCodes.Ldc_I4_1 ? 1 : 0;
+            int k = j + 1;
+            for (int hops = 0; hops < 2 && k < ins.Count && (ins[k].Op == OpCodes.Br || ins[k].Op == OpCodes.Br_S); hops++)
+            {
+                int next = BrTarget(k);
+                if (next < 0) { k = ins.Count; break; }
+                k = next;
+            }
+            if (isNull && k + 1 < ins.Count && ins[k].Op == OpCodes.Ldnull && !targets.Contains(ins[k + 1].Off))
+            {
+                var op2 = ins[k + 1].Op;
+                if (op2 == OpCodes.Beq || op2 == OpCodes.Beq_S || op2 == OpCodes.Bne_Un || op2 == OpCodes.Bne_Un_S)
+                {
+                    int nullDest = (op2 == OpCodes.Beq || op2 == OpCodes.Beq_S) ? BrTarget(k + 1) : (k + 2 < ins.Count ? k + 2 : -1);
+                    if (nullDest >= 0)
+                    {
+                        var nl = new List<int>(1) { nullDest };
+                        foreach (var er in body.ExceptionRegions)
+                            if (ins[j].Off >= er.TryOffset && ins[j].Off < er.TryOffset + er.TryLength && offToIdx.TryGetValue(er.HandlerOffset, out int ht))
+                                nl.Add(ht);
+                        succ[j] = nl;
+                    }
+                    continue;
+                }
+                bool eqNull = op2 == OpCodes.Ceq;
+                bool neqNull = op2 == OpCodes.Cgt_Un;
+                if (!eqNull && !neqNull && op2 == OpCodes.Call)
+                {
+                    var callee = Callee(mod.R, Tok(ins[k + 1].Arg));
+                    if (IsKnownNullEquality(callee.Parent, callee.Name, out bool isEq)) { eqNull = isEq; neqNull = !isEq; }
+                }
+                if (!eqNull && !neqNull) continue;
+                c = eqNull ? 1 : 0;
+                k += 2;
+            }
+            if (!isNull && k + 2 < ins.Count && Loc(ins[k], true) is int tb && tb >= 0
+                && Loc(ins[k + 1], false) == tb && !targets.Contains(ins[k + 1].Off) && !targets.Contains(ins[k + 2].Off))
+                k += 2;
+            if (k >= ins.Count || !BranchOnValue(ins[k].Op)) continue;
+            bool isBrTrue = ins[k].Op == OpCodes.Brtrue || ins[k].Op == OpCodes.Brtrue_S;
+            bool taken = isBrTrue ? (c != 0) : (c == 0);
+            int dest = taken ? BrTarget(k) : (k + 1 < ins.Count ? k + 1 : -1);
+            if (dest < 0) continue;
+            var list = new List<int>(1) { dest };
+            foreach (var er in body.ExceptionRegions)
+                if (ins[j].Off >= er.TryOffset && ins[j].Off < er.TryOffset + er.TryLength && offToIdx.TryGetValue(er.HandlerOffset, out int ht))
+                    list.Add(ht);
+            succ[j] = list;
+        }
+        var inDeg = new int[ins.Count];
+        for (int j = 0; j < ins.Count; j++)
+            foreach (int v in succ[j]) inDeg[v]++;
+        return (offToIdx, succ, inDeg);
     }
 
     // If the value loaded at `j` is null-tested by a conditional branch, returns the branch
     // edge `(From, To)` along which the value is guaranteed non-null.
-    (int From, int To)? NonNullBranchEdge(List<Ins> ins, Dictionary<int, int> offToIdx, int j)
+    (int From, int To)? NonNullBranchEdge(List<Ins> ins, Dictionary<int, int> offToIdx, int[] inDeg, int j)
     {
         if (j + 1 >= ins.Count) return null;
         int BrTarget(int b) => b + 1 < ins.Count && offToIdx.TryGetValue(ins[b + 1].Off + ins[b].Arg, out var t) ? t : -1;
@@ -767,12 +949,27 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
         var op2 = ins[k + 1].Op;
         if (op2 == OpCodes.Beq || op2 == OpCodes.Beq_S) return k + 2 < ins.Count ? (k + 1, k + 2) : null;
         if (op2 == OpCodes.Bne_Un || op2 == OpCodes.Bne_Un_S) { int t = BrTarget(k + 1); return t >= 0 ? (k + 1, t) : null; }
-        bool eqNull = op2 == OpCodes.Ceq || (op2 == OpCodes.Call && Callee(mod.R, Tok(ins[k + 1].Arg)).Name == "op_Equality");
-        bool neqNull = op2 == OpCodes.Cgt_Un || (op2 == OpCodes.Call && Callee(mod.R, Tok(ins[k + 1].Arg)).Name == "op_Inequality");
+        bool eqNull = op2 == OpCodes.Ceq;
+        bool neqNull = op2 == OpCodes.Cgt_Un;
+        if (!eqNull && !neqNull && op2 == OpCodes.Call)
+        {
+            var callee = Callee(mod.R, Tok(ins[k + 1].Arg));
+            if (IsKnownNullEquality(callee.Parent, callee.Name, out bool isEq)) { eqNull = isEq; neqNull = !isEq; }
+        }
         if (!eqNull && !neqNull) return null;
         int b = k + 2;
+        if (b >= ins.Count || inDeg[b] > 1) return null;
+        // Last term of a short-circuit `||` / `&&` jumps over the constant-bool trampoline to the branch.
+        // Only follow when the join has in-degree 1 after the constant-bool side bypassed it.
+        if (ins[b].Op == OpCodes.Br || ins[b].Op == OpCodes.Br_S)
+        {
+            int bt = BrTarget(b);
+            if (bt < 0 || inDeg[bt] != 1) return null;
+            b = bt;
+        }
         // Debug builds spill the bool comparison into a temp local before branching.
-        if (b + 2 < ins.Count && Loc(ins[b], true) is int tb && tb >= 0 && Loc(ins[b + 1], false) == tb) b += 2;
+        if (b + 2 < ins.Count && Loc(ins[b], true) is int tb && tb >= 0 && Loc(ins[b + 1], false) == tb
+            && inDeg[b + 1] == 1 && inDeg[b + 2] == 1) b += 2;
         if (b >= ins.Count) return null;
         var bop = ins[b].Op;
         if (bop == OpCodes.Brtrue || bop == OpCodes.Brtrue_S) { int to = eqNull ? b + 1 : BrTarget(b); return to >= 0 && to < ins.Count ? (b, to) : null; }
@@ -803,7 +1000,15 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
     bool MethodMayReturnNull(OpCode callOp, EntityHandle h, int checkedArgIdx)
     {
         if (IsOverridable(callOp, h) || h.Kind != HandleKind.MethodDefinition) return true;
-        var md = mod.R.GetMethodDefinition((MethodDefinitionHandle)h);
+        int row = MetadataTokens.GetRowNumber((MethodDefinitionHandle)h);
+        var key = (callOp, row, checkedArgIdx);
+        if (retNullCache.TryGetValue(key, out bool cached)) return cached;
+        return retNullCache[key] = MethodMayReturnNullCore((MethodDefinitionHandle)h, checkedArgIdx);
+    }
+
+    bool MethodMayReturnNullCore(MethodDefinitionHandle mh, int checkedArgIdx)
+    {
+        var md = mod.R.GetMethodDefinition(mh);
         if (md.RelativeVirtualAddress == 0) return true;
         var body = mod.Pe.GetMethodBody(md.RelativeVirtualAddress);
         var targets = new HashSet<int>();
@@ -894,15 +1099,24 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
     bool ParamNullChecked(OpCode callOp, EntityHandle h, bool instance, int k)
     {
         if (IsOverridable(callOp, h) || h.Kind != HandleKind.MethodDefinition) return false;
-        var md = mod.R.GetMethodDefinition((MethodDefinitionHandle)h);
+        int row = MetadataTokens.GetRowNumber((MethodDefinitionHandle)h);
+        var key = (callOp, row, instance, k);
+        if (paramNullCache.TryGetValue(key, out bool cached)) return cached;
+        return paramNullCache[key] = ParamNullCheckedCore((MethodDefinitionHandle)h, instance, k);
+    }
+
+    bool ParamNullCheckedCore(MethodDefinitionHandle mh, bool instance, int k)
+    {
+        var md = mod.R.GetMethodDefinition(mh);
         if (md.RelativeVirtualAddress == 0) return false;
         var body = mod.Pe.GetMethodBody(md.RelativeVirtualAddress);
-        var ins = Decode(body.GetILReader(), new HashSet<int>());
+        var targets = new HashSet<int>();
+        var ins = Decode(body.GetILReader(), targets);
         if (ins == null || ins.Count == 0) return false;
         int idx = k + (instance ? 1 : 0);
         foreach (var ix in ins)
             if ((ix.Op == OpCodes.Starg || ix.Op == OpCodes.Starg_S || ix.Op == OpCodes.Ldarga || ix.Op == OpCodes.Ldarga_S) && ix.Arg == idx) return false;
-        var (offToIdx, succ) = BuildCfg(body, ins);
+        var (offToIdx, succ, inDeg) = BuildCfg(body, ins, targets);
         bool hasCheck = false;
         var nonNullEdges = new HashSet<(int, int)>();
         var unsafeUses = new HashSet<int>();
@@ -912,7 +1126,7 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
             if (NullCheckAt(ins, j + 1))
             {
                 hasCheck = true;
-                if (NonNullBranchEdge(ins, offToIdx, j) is (int from, int to)) nonNullEdges.Add((from, to));
+                if (NonNullBranchEdge(ins, offToIdx, inDeg, j) is (int from, int to)) nonNullEdges.Add((from, to));
             }
             else unsafeUses.Add(j);
         }
@@ -1018,18 +1232,19 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
             if (m.RelativeVirtualAddress == 0) continue;
             // A body this reader cannot follow (obfuscated, hand-written): nothing checked, nothing claimed.
             try { Scan(mh, m); }
-            catch (BadImageFormatException) { }
-            catch (ArgumentException) { }
+            catch (BadImageFormatException) { wocAll = true; methodEffects[MetadataTokens.GetRowNumber(mh)] = (null, null, true); }
+            catch (ArgumentException) { wocAll = true; methodEffects[MetadataTokens.GetRowNumber(mh)] = (null, null, true); }
         }
     }
 
     void Scan(MethodDefinitionHandle mh, MethodDefinition m)
     {
         var r = mod.R;
+        int methodRow = MetadataTokens.GetRowNumber(mh);
         var body = mod.Pe.GetMethodBody(m.RelativeVirtualAddress);
         var targets = new HashSet<int>();
         var ins = Decode(body.GetILReader(), targets);
-        if (ins == null) return;
+        if (ins == null) { wocAll = true; methodEffects[methodRow] = (null, null, true); return; }
         bool hasRet = m.DecodeSignature(this, null).ReturnType != "System.Void";
         foreach (var er in body.ExceptionRegions)
         {
@@ -1038,7 +1253,24 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
         }
         scanType = Name(r, m.GetDeclaringType());
         scanMethod = r.GetString(m.Name);
-        var locKey = "L" + MetadataTokens.GetRowNumber(mh) + ":";
+        bool notCtor = scanMethod is not (".ctor" or ".cctor");
+        HashSet<string> mWrites = null;
+        List<int> mDirectCalls = null;
+        bool mHasExtCall = false;
+        void RecordWrite(string fk, bool addrTaken)
+        {
+            (mWrites ??= new(StringComparer.Ordinal)).Add(fk);
+            if (notCtor) writtenOutsideCtor.Add(fk);
+            if (addrTaken) fieldAddrTaken.Add(fk);
+            if (!fieldWriters.TryGetValue(fk, out var ws)) fieldWriters[fk] = ws = new();
+            ws.Add(methodRow);
+        }
+        void RecordRefSite(int targetRow, int at)
+        {
+            if (!methodRefSites.TryGetValue(targetRow, out var list)) methodRefSites[targetRow] = list = new();
+            list.Add((methodRow, at));
+        }
+        var locKey = "L" + methodRow + ":";
         var locVer = new Dictionary<int, int>();
         string CurLoc(int l) => locKey + l + "#" + (locVer.TryGetValue(l, out var v) ? v : 0);
         string NewLoc(int l) => locKey + l + "#" + (locVer[l] = (locVer.TryGetValue(l, out var v) ? v : 0) + 1);
@@ -1052,10 +1284,9 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
         {
             if (sink != null && !poisonedSinks.Contains(sink)) checkedSinks.Add(sink);
         }
-        // Sound per-path nullness: track every local version's definition index and every unsafe
-        // use (receiver deref or non-null-checked argument) by local SLOT or FIELD token, then run
-        // forward may-be-null BFS over the CFG so conditional checks, conditional overwrites, or
-        // method declaration order never mask an unchecked path.
+        // Sound per-path nullness: record every local definition, dereference, field write, and
+        // call-site reference during this single IL pass; Pass 2 runs CFG BFS only for sinks
+        // reachable from stored failed lookups.
         var locDefAt = new Dictionary<string, (int LocIdx, int InsIdx)>();
         var locUses = new Dictionary<int, HashSet<int>>();
         var fieldUses = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
@@ -1113,7 +1344,10 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
 
             if ((op == OpCodes.Ldftn || op == OpCodes.Ldvirtftn) && Tok(x.Arg).Kind == HandleKind.MethodDefinition)
             {
-                escapedReturns.Add("R" + MetadataTokens.GetRowNumber((MethodDefinitionHandle)Tok(x.Arg)));
+                int targetRow = MetadataTokens.GetRowNumber((MethodDefinitionHandle)Tok(x.Arg));
+                escapedReturns.Add("R" + targetRow);
+                ldftnMethods.Add(targetRow);
+                RecordRefSite(targetRow, i);
                 st.Add(null);
                 continue;
             }
@@ -1128,6 +1362,7 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
             {
                 if (op == OpCodes.Ldflda) NoteDeref(Pop(), i);
                 var fk = "F" + x.Arg;
+                RecordWrite(fk, true);
                 if (!fieldUses.TryGetValue(fk, out var fs)) fieldUses[fk] = fs = new();
                 fs.Add(i);
                 st.Add(null);
@@ -1161,7 +1396,16 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
             }
             if (op == OpCodes.Call || op == OpCodes.Callvirt || op == OpCodes.Newobj)
             {
-                var (parent, name, sig, gen) = Callee(r, Tok(x.Arg));
+                var tok = Tok(x.Arg);
+                if (tok.Kind == HandleKind.MethodDefinition)
+                {
+                    int targetRow = MetadataTokens.GetRowNumber((MethodDefinitionHandle)tok);
+                    RecordRefSite(targetRow, i);
+                    if (IsOverridable(op, tok)) mHasExtCall = true;
+                    else (mDirectCalls ??= new()).Add(targetRow);
+                }
+                else mHasExtCall = true;
+                var (parent, name, sig, gen) = Callee(r, tok);
                 if (sig == null) { st.Clear(); continue; }
                 var p = sig.Value.ParameterTypes;
                 var a = new V[p.Length];
@@ -1181,13 +1425,13 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
                 for (int k = 0; k < a.Length; k++)
                 {
                     if (a[k] == null || a[k] == carry || (k == 0 && sinkCarry != null) || (a[k].Pend == null && a[k].Sink == null)) continue;
-                    bool held = ParamNullChecked(op, Tok(x.Arg), isInstCall, k);
+                    bool held = ParamNullChecked(op, tok, isInstCall, k);
                     if (held)
                     {
                         MarkChecked(a[k].Sink);
                         if (a[k].Sink != null) heldArgSinks.Add((a[k].Sink, k + (isInstCall ? 1 : 0)));
                     }
-                    else if (name is not ("op_Equality" or "op_Inequality")) NoteDeref(a[k], i);
+                    else if (!IsKnownNullEquality(parent, name, out _)) NoteDeref(a[k], i);
                     Judge(a[k], held);
                 }
                 V ret = null;
@@ -1200,7 +1444,10 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
                 }
                 if (sinkCarry != null)
                 {
-                    st.Add(Forward(sinkCarry, i));
+                    // Link sinkCarry -> result only when sinkCarry can still be null at this call site.
+                    var fwSink = "W" + (++callSiteId);
+                    condSinkLinks.Add((methodRow, sinkCarry, fwSink, i));
+                    st.Add(Forward(fwSink, i));
                     continue;
                 }
                 if (parent == "System.Type" && name == "GetTypeFromHandle") ret = a[0];
@@ -1219,16 +1466,16 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
                         else ret = Fail(msg, i);
                     }
                 }
-                else if (op != OpCodes.Newobj && Tok(x.Arg).Kind == HandleKind.MethodDefinition && sig.Value.ReturnType != "System.Void")
+                else if (op != OpCodes.Newobj && tok.Kind == HandleKind.MethodDefinition && sig.Value.ReturnType != "System.Void")
                 {
-                    var retKey = "R" + MetadataTokens.GetRowNumber((MethodDefinitionHandle)Tok(x.Arg));
+                    var retKey = "R" + MetadataTokens.GetRowNumber((MethodDefinitionHandle)tok);
                     var site = "C" + (++callSiteId);
                     if (!returnCallSites.TryGetValue(retKey, out var sites)) returnCallSites[retKey] = sites = new();
                     sites.Add(site);
                     // Unless the null-checking helper is proven to return non-null on every path,
                     // an unchecked dereference of its return value must still poison the argument sink.
                     foreach (var (hs, argIdx) in heldArgSinks)
-                        if (MethodMayReturnNull(op, Tok(x.Arg), argIdx)) sinkLinks.Add((hs, site));
+                        if (MethodMayReturnNull(op, tok, argIdx)) sinkLinks.Add((hs, site));
                     ret = Forward(site, i);
                 }
                 if (op == OpCodes.Newobj || sig.Value.ReturnType != "System.Void") st.Add(ret);
@@ -1239,7 +1486,7 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
                 if (hasRet && st.Count > 0)
                 {
                     var rv = Pop();
-                    var retSink = "R" + MetadataTokens.GetRowNumber(mh);
+                    var retSink = "R" + methodRow;
                     if (rv?.Pend != null && !rv.Done) { rv.Done = true; stored.Add((rv.Pend, retSink)); }
                     else if (rv?.Sink != null) sinkLinks.Add((rv.Sink, retSink));
                 }
@@ -1253,161 +1500,23 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
                 if (op == OpCodes.Stfld) NoteDeref(Pop(), i);
                 string dst = stLoc >= 0 ? NewLoc(stLoc) : "F" + x.Arg;
                 if (stLoc >= 0) locDefAt[dst] = (stLoc, i);
+                else RecordWrite(dst, false);
                 if (sv?.Pend != null && !sv.Done) { sv.Done = true; stored.Add((sv.Pend, dst)); }
                 else if (sv?.Sink != null) sinkLinks.Add((sv.Sink, dst));
                 continue;
             }
+            if (op == OpCodes.Calli) mHasExtCall = true;
             if (op.FlowControl is FlowControl.Branch or FlowControl.Return or FlowControl.Throw || op == OpCodes.Calli) { st.Clear(); continue; }
             for (int k = Count(op.StackBehaviourPop); k > 0; k--) Pop();
             for (int k = Count(op.StackBehaviourPush); k > 0; k--) st.Add(null);
         }
         foreach (var v in pending) Judge(v, false); // returned, passed on, dropped: not shown to be checked
-        if ((locUses.Count > 0 && locDefAt.Count > 0) || fieldUses.Count > 0)
+        methodEffects[methodRow] = (mWrites, mDirectCalls, mHasExtCall);
+        if (locDefAt.Count > 0 || locUses.Count > 0) methodLocInfo[methodRow] = (locDefAt, locUses);
+        foreach (var (fk, uses) in fieldUses)
         {
-            var (offToIdx, succ) = BuildCfg(body, ins);
-            // For each conditional branch instruction that null-checks a local or field, record
-            // which outgoing edge (brIdx -> nonNullTargetIdx) guarantees it is non-null.
-            // Static fields (`ldsfld`) share one location; instance fields (`ldfld`) only qualify
-            // when every load of that field in this method is off `this` (`ldarg.0`, never `a.F`/`b.F`).
-            var nonThisFieldLoads = new HashSet<string>(StringComparer.Ordinal);
-            for (int j = 0; j < ins.Count; j++)
-            {
-                if (ins[j].Op == OpCodes.Ldfld && !(j > 0 && ins[j - 1].Op == OpCodes.Ldarg_0 && !targets.Contains(ins[j].Off)))
-                    nonThisFieldLoads.Add("F" + ins[j].Arg);
-            }
-            var nonNullEdge = new Dictionary<(int From, int To), HashSet<int>>();
-            var nonNullFieldEdge = new Dictionary<(int From, int To), HashSet<string>>();
-            for (int j = 0; j < ins.Count; j++)
-            {
-                int l = Loc(ins[j], false);
-                if (l >= 0 && NonNullBranchEdge(ins, offToIdx, j) is (int from, int to))
-                {
-                    if (!nonNullEdge.TryGetValue((from, to), out var set)) nonNullEdge[(from, to)] = set = new();
-                    set.Add(l);
-                    continue;
-                }
-                bool safeFieldLoad = ins[j].Op == OpCodes.Ldsfld
-                    || (ins[j].Op == OpCodes.Ldfld && !nonThisFieldLoads.Contains("F" + ins[j].Arg) && m.DecodeSignature(this, null).Header.IsInstance);
-                if (safeFieldLoad && NonNullBranchEdge(ins, offToIdx, j) is (int fFrom, int fTo))
-                {
-                    if (!nonNullFieldEdge.TryGetValue((fFrom, fTo), out var fset)) nonNullFieldEdge[(fFrom, fTo)] = fset = new(StringComparer.Ordinal);
-                    fset.Add("F" + ins[j].Arg);
-                }
-            }
-            foreach (var (dSink, def) in locDefAt)
-            {
-                if (poisonedSinks.Contains(dSink) || !locUses.TryGetValue(def.LocIdx, out var uses)) continue;
-                var seen = new bool[ins.Count];
-                var q = new Queue<int>();
-                foreach (int nx in succ[def.InsIdx]) { seen[nx] = true; q.Enqueue(nx); }
-                bool reachableNull = false;
-                while (q.Count > 0)
-                {
-                    int u = q.Dequeue();
-                    if (uses.Contains(u)) { reachableNull = true; break; }
-                    if (Loc(ins[u], true) == def.LocIdx) continue; // overwritten by a later assignment
-                    foreach (int v in succ[u])
-                    {
-                        if (seen[v]) continue;
-                        if (nonNullEdge.TryGetValue((u, v), out var nn) && nn.Contains(def.LocIdx)) continue;
-                        seen[v] = true;
-                        q.Enqueue(v);
-                    }
-                }
-                if (reachableNull) { poisonedSinks.Add(dSink); checkedSinks.Remove(dSink); }
-            }
-            // Fields: order-independent per-method CFG check from method entry (0), from every
-            // write (`stfld`/`stsfld`) to F, and (for non-readonly fields) after any call in this
-            // method that may mutate F. A private field never written outside .ctor/.cctor cannot
-            // be mutated by any call; once any non-ctor method writes F (or F is non-private), any
-            // external/delegate/overridable/indirect call conservatively counts as a potential write.
-            bool IsInitOnlyField(int tokVal)
-            {
-                var fh = Tok(tokVal);
-                return fh.Kind == HandleKind.FieldDefinition && (mod.R.GetFieldDefinition((FieldDefinitionHandle)fh).Attributes & FieldAttributes.InitOnly) != 0;
-            }
-            bool IsPrivateField(int tokVal)
-            {
-                var fh = Tok(tokVal);
-                return fh.Kind == HandleKind.FieldDefinition
-                    && (mod.R.GetFieldDefinition((FieldDefinitionHandle)fh).Attributes & FieldAttributes.FieldAccessMask) == FieldAttributes.Private;
-            }
-            bool WrittenOutsideCtor(string targetField)
-            {
-                foreach (var omh in mod.R.MethodDefinitions)
-                {
-                    var omd = mod.R.GetMethodDefinition(omh);
-                    if (omd.RelativeVirtualAddress == 0) continue;
-                    var oname = mod.R.GetString(omd.Name);
-                    if (oname is ".ctor" or ".cctor") continue;
-                    var oins = Decode(mod.Pe.GetMethodBody(omd.RelativeVirtualAddress).GetILReader(), new HashSet<int>());
-                    if (oins == null) return true;
-                    foreach (var ox in oins)
-                        if ((ox.Op == OpCodes.Stfld || ox.Op == OpCodes.Stsfld || ox.Op == OpCodes.Ldflda || ox.Op == OpCodes.Ldsflda)
-                            && ("F" + ox.Arg) == targetField) return true;
-                }
-                return false;
-            }
-            bool MethodMayWriteField(OpCode callOp, EntityHandle ch, string targetField, bool anyExternalMayWrite, HashSet<int> vis)
-            {
-                if (callOp == OpCodes.Calli || IsOverridable(callOp, ch)) return anyExternalMayWrite;
-                if (ch.Kind != HandleKind.MethodDefinition) return anyExternalMayWrite;
-                var mHandle = (MethodDefinitionHandle)ch;
-                int row = MetadataTokens.GetRowNumber(mHandle);
-                if (!vis.Add(row)) return false;
-                var md = mod.R.GetMethodDefinition(mHandle);
-                if (md.RelativeVirtualAddress == 0) return anyExternalMayWrite;
-                var mins = Decode(mod.Pe.GetMethodBody(md.RelativeVirtualAddress).GetILReader(), new HashSet<int>());
-                if (mins == null) return true;
-                foreach (var mx in mins)
-                {
-                    var mop = mx.Op;
-                    if ((mop == OpCodes.Stfld || mop == OpCodes.Stsfld || mop == OpCodes.Ldflda || mop == OpCodes.Ldsflda)
-                        && ("F" + mx.Arg) == targetField) return true;
-                    if ((mop == OpCodes.Call || mop == OpCodes.Callvirt || mop == OpCodes.Calli || mop == OpCodes.Newobj)
-                        && MethodMayWriteField(mop, mop == OpCodes.Calli ? default : Tok(mx.Arg), targetField, anyExternalMayWrite, vis)) return true;
-                }
-                return false;
-            }
-            foreach (var (fSink, uses) in fieldUses)
-            {
-                if (poisonedSinks.Contains(fSink) || ins.Count == 0) continue;
-                int fTok = 0;
-                bool hasTok = int.TryParse(fSink.Substring(1), out fTok);
-                bool isReadonly = hasTok && IsInitOnlyField(fTok);
-                bool isPriv = hasTok && IsPrivateField(fTok);
-                bool mayMutateByCall = !isReadonly && (!isPriv || WrittenOutsideCtor(fSink));
-                var seen = new bool[ins.Count];
-                var q = new Queue<int>();
-                seen[0] = true;
-                q.Enqueue(0);
-                for (int w = 0; w < ins.Count; w++)
-                {
-                    var wop = ins[w].Op;
-                    bool mutates = ((wop == OpCodes.Stfld || wop == OpCodes.Stsfld) && ("F" + ins[w].Arg) == fSink)
-                        || (mayMutateByCall && (wop == OpCodes.Call || wop == OpCodes.Callvirt || wop == OpCodes.Calli || wop == OpCodes.Newobj)
-                            && !(wop == OpCodes.Call && Callee(mod.R, Tok(ins[w].Arg)).Name is "op_Equality" or "op_Inequality")
-                            && MethodMayWriteField(wop, wop == OpCodes.Calli ? default : Tok(ins[w].Arg), fSink, true, new HashSet<int>()));
-                    if (mutates)
-                    {
-                        foreach (int nx in succ[w]) if (!seen[nx]) { seen[nx] = true; q.Enqueue(nx); }
-                    }
-                }
-                bool reachableNull = false;
-                while (q.Count > 0)
-                {
-                    int u = q.Dequeue();
-                    if (uses.Contains(u)) { reachableNull = true; break; }
-                    foreach (int v in succ[u])
-                    {
-                        if (seen[v]) continue;
-                        if (nonNullFieldEdge.TryGetValue((u, v), out var nn) && nn.Contains(fSink)) continue;
-                        seen[v] = true;
-                        q.Enqueue(v);
-                    }
-                }
-                if (reachableNull) { poisonedSinks.Add(fSink); checkedSinks.Remove(fSink); }
-            }
+            if (!fieldUseMethods.TryGetValue(fk, out var list)) fieldUseMethods[fk] = list = new();
+            list.Add((methodRow, uses));
         }
 
         V Forward(string sink, int i)
@@ -1426,6 +1535,610 @@ public sealed class QGateHarmony : ISignatureTypeProvider<string, object>, ICust
             var v = new V { Pend = msg };
             pending.Add(v);
             return v;
+        }
+    }
+
+    bool IsInitOnlyField(int tokVal)
+    {
+        var fh = Tok(tokVal);
+        return fh.Kind == HandleKind.FieldDefinition && (mod.R.GetFieldDefinition((FieldDefinitionHandle)fh).Attributes & FieldAttributes.InitOnly) != 0;
+    }
+
+    bool IsFieldEncapsulated(int tokVal, out bool isCompilerGenType)
+    {
+        isCompilerGenType = false;
+        var fh = Tok(tokVal);
+        if (fh.Kind != HandleKind.FieldDefinition) return false;
+        var fd = mod.R.GetFieldDefinition((FieldDefinitionHandle)fh);
+        var td = mod.R.GetTypeDefinition(fd.GetDeclaringType());
+        isCompilerGenType = IsCompilerGenerated(td);
+        bool privField = (fd.Attributes & FieldAttributes.FieldAccessMask) == FieldAttributes.Private;
+        bool nestedPriv = (td.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPrivate;
+        return privField || nestedPriv;
+    }
+
+    bool FieldExternalMayWrite(int currentMethodRow, string fSink)
+    {
+        if (!int.TryParse(fSink.Substring(1), out int fTok)) return true;
+        if (IsInitOnlyField(fTok)) return false;
+        if (!IsFieldEncapsulated(fTok, out bool isCgType)) return true;
+        if (wocAll) return true;
+        if (!writtenOutsideCtor.Contains(fSink)) return false;
+        // A field on a private compiler-generated closure/state-machine type (never addr-taken)
+        // cannot be mutated by an external call if every writer is non-escaped (not ldftn'd) and
+        // either this method or a non-public / compiler-generated state-machine helper (e.g. Dispose/MoveNext).
+        if (isCgType && !fieldAddrTaken.Contains(fSink) && fieldWriters.TryGetValue(fSink, out var writers))
+        {
+            bool allSafe = true;
+            foreach (int wRow in writers)
+            {
+                if (ldftnMethods.Contains(wRow)) { allSafe = false; break; }
+                if (wRow == currentMethodRow) continue;
+                var wmd = mod.R.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(wRow));
+                var wtd = mod.R.GetTypeDefinition(wmd.GetDeclaringType());
+                bool wPrivOrAsm = (wmd.Attributes & MethodAttributes.MemberAccessMask) is MethodAttributes.Private or MethodAttributes.Assembly;
+                bool wCgPrivType = (wtd.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPrivate && IsCompilerGenerated(wtd);
+                if (!wPrivOrAsm && !wCgPrivType) { allSafe = false; break; }
+            }
+            if (allSafe) return false;
+        }
+        return true;
+    }
+
+    bool FieldMayMutateByCall(int currentMethodRow, string fSink)
+    {
+        if (!int.TryParse(fSink.Substring(1), out int fTok)) return true;
+        if (IsInitOnlyField(fTok)) return false;
+        if (!IsFieldEncapsulated(fTok, out _)) return true;
+        return wocAll || writtenOutsideCtor.Contains(fSink);
+    }
+
+    static bool IsCallOp(OpCode op) => op == OpCodes.Call || op == OpCodes.Callvirt || op == OpCodes.Calli || op == OpCodes.Newobj;
+
+    bool CallMayWriteField(Ins ins, string targetField, bool anyExternalMayWrite)
+    {
+        var op = ins.Op;
+        if (!IsCallOp(op)) return false;
+        if (op == OpCodes.Call)
+        {
+            var c = Callee(mod.R, Tok(ins.Arg));
+            if (IsKnownNullEquality(c.Parent, c.Name, out _)) return false;
+        }
+        if (op == OpCodes.Calli) return anyExternalMayWrite;
+        var ch = Tok(ins.Arg);
+        if (IsOverridable(op, ch) || ch.Kind != HandleKind.MethodDefinition) return anyExternalMayWrite;
+        return MethodMayWriteField(MetadataTokens.GetRowNumber((MethodDefinitionHandle)ch), targetField, anyExternalMayWrite);
+    }
+
+    bool MethodMayWriteField(int row, string targetField, bool anyExternalMayWrite)
+    {
+        var key = (row, anyExternalMayWrite ? targetField : "I:" + targetField);
+        if (mayWriteCache.TryGetValue(key, out bool cached)) return cached;
+        var vis = new HashSet<int>();
+        var q = new Queue<int>();
+        vis.Add(row);
+        q.Enqueue(row);
+        while (q.Count > 0)
+        {
+            int cur = q.Dequeue();
+            if (!methodEffects.TryGetValue(cur, out var eff)) return mayWriteCache[key] = true;
+            if ((anyExternalMayWrite && eff.HasExternalCall) || (eff.Writes != null && eff.Writes.Contains(targetField))) return mayWriteCache[key] = true;
+            if (eff.DirectCalls != null)
+                foreach (int nxt in eff.DirectCalls)
+                    if (vis.Add(nxt)) q.Enqueue(nxt);
+        }
+        return mayWriteCache[key] = false;
+    }
+
+    MethodCfg GetMethodCfg(int row)
+    {
+        if (cfgCache.TryGetValue(row, out var existing)) return existing;
+        var mh = MetadataTokens.MethodDefinitionHandle(row);
+        var m = mod.R.GetMethodDefinition(mh);
+        if (m.RelativeVirtualAddress == 0) return cfgCache[row] = null;
+        var body = mod.Pe.GetMethodBody(m.RelativeVirtualAddress);
+        var targets = new HashSet<int>();
+        var ins = Decode(body.GetILReader(), targets);
+        if (ins == null || ins.Count == 0) return cfgCache[row] = null;
+        foreach (var er in body.ExceptionRegions)
+        {
+            targets.Add(er.HandlerOffset);
+            if (er.Kind == ExceptionRegionKind.Filter) targets.Add(er.FilterOffset);
+        }
+        var (offToIdx, succ, inDeg) = BuildCfg(body, ins, targets, m);
+
+        // Identify single-receiver fields: static (`ldsfld`) or instance (`ldfld`) where every load
+        // in this method shares one receiver (`ldarg k`, single-def `ldloc l`, or `this.<>8__disp`).
+        var argMutated = new HashSet<int>();
+        var addrTakenLocs = new HashSet<int>();
+        var locStores = new Dictionary<int, int>();
+        var dispStores = new Dictionary<int, int>();
+        var locAddrStored = new HashSet<int>();
+        for (int j = 0; j < ins.Count; j++)
+        {
+            var op = ins[j].Op;
+            if (op == OpCodes.Starg || op == OpCodes.Starg_S || op == OpCodes.Ldarga || op == OpCodes.Ldarga_S) argMutated.Add(ins[j].Arg);
+            if (op == OpCodes.Ldloca || op == OpCodes.Ldloca_S)
+            {
+                addrTakenLocs.Add(ins[j].Arg);
+                if (j + 1 < ins.Count && Loc(ins[j + 1], true) >= 0) locAddrStored.Add(ins[j].Arg);
+            }
+            int sl = Loc(ins[j], true);
+            if (sl >= 0) locStores[sl] = locStores.TryGetValue(sl, out int cnt) ? cnt + 1 : 1;
+            if (op == OpCodes.Stfld) dispStores[ins[j].Arg] = dispStores.TryGetValue(ins[j].Arg, out int dc) ? dc + 1 : 1;
+        }
+        ImmutableArray<string> localTypes = default;
+        bool localTypesDecoded = false;
+        ImmutableArray<string> GetLocalTypes()
+        {
+            if (!localTypesDecoded)
+            {
+                localTypes = !body.LocalSignature.IsNil
+                    ? mod.R.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(this, null)
+                    : ImmutableArray<string>.Empty;
+                localTypesDecoded = true;
+            }
+            return localTypes;
+        }
+        bool IsDisplayStructLocal(int slot)
+        {
+            if (locAddrStored.Contains(slot)) return false;
+            var lts = GetLocalTypes();
+            if (slot >= lts.Length || !local.TryGetValue(lts[slot], out var x)) return false;
+            var td = mod.R.GetTypeDefinition(x.H);
+            return (td.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPrivate
+                && IsCompilerGenerated(td)
+                && !td.BaseType.IsNil && BaseName(mod.R, td.BaseType) == "System.ValueType";
+        }
+        bool isInstMethod = m.DecodeSignature(this, null).Header.IsInstance;
+        string ReceiverOf(int j)
+        {
+            if (ins[j].Op == OpCodes.Ldsfld) return "S";
+            if (ins[j].Op != OpCodes.Ldfld || targets.Contains(ins[j].Off) || j == 0) return null;
+            int a = ArgLoad(ins[j - 1]);
+            if (a >= 0 && !argMutated.Contains(a) && (a > 0 || isInstMethod)) return "A" + a;
+            int l = Loc(ins[j - 1], false);
+            if (l >= 0 && (!locStores.TryGetValue(l, out int sc) || sc <= 1)
+                && (!addrTakenLocs.Contains(l) || IsDisplayStructLocal(l))) return "L" + l;
+            if (j >= 2 && isInstMethod && ins[j - 1].Op == OpCodes.Ldfld && ins[j - 2].Op == OpCodes.Ldarg_0
+                && !targets.Contains(ins[j - 1].Off) && !argMutated.Contains(0)
+                && (!dispStores.TryGetValue(ins[j - 1].Arg, out int dc) || dc <= 1)
+                && LocalFieldName(ins[j - 1].Arg) is string dn && dn.StartsWith("<>8__", StringComparison.Ordinal))
+                return "A0.F" + ins[j - 1].Arg;
+            return null;
+        }
+        var safeFieldReceiver = new Dictionary<string, string>(StringComparer.Ordinal);
+        var unsafeFields = new HashSet<string>(StringComparer.Ordinal);
+        for (int j = 0; j < ins.Count; j++)
+        {
+            if (ins[j].Op != OpCodes.Ldfld && ins[j].Op != OpCodes.Ldsfld) continue;
+            var fk = "F" + ins[j].Arg;
+            if (unsafeFields.Contains(fk)) continue;
+            var rk = ReceiverOf(j);
+            if (rk == null || (safeFieldReceiver.TryGetValue(fk, out var prev) && prev != rk))
+            {
+                safeFieldReceiver.Remove(fk);
+                unsafeFields.Add(fk);
+            }
+            else safeFieldReceiver[fk] = rk;
+        }
+
+        var nonNullLocEdge = new Dictionary<(int From, int To), HashSet<int>>();
+        var nonNullFieldEdge = new Dictionary<(int From, int To), HashSet<string>>();
+        var nullBit = new Dictionary<string, int>(StringComparer.Ordinal);
+        int AllocBit(string key) => nullBit.TryGetValue(key, out int b) ? b : (nullBit.Count < 64 ? (nullBit[key] = nullBit.Count) : -1);
+        var edgeBlockMask = new Dictionary<(int, int), ulong>();
+        for (int j = 0; j < ins.Count; j++)
+        {
+            int l = Loc(ins[j], false);
+            if (l >= 0 && NonNullBranchEdge(ins, offToIdx, inDeg, j) is (int from, int to))
+            {
+                if (!nonNullLocEdge.TryGetValue((from, to), out var set)) nonNullLocEdge[(from, to)] = set = new();
+                set.Add(l);
+                // Address-taken locals (`ldloca`) can be mutated through a ref alias at any point:
+                // exclude them from secondary nullMask tracking completely.
+                if (!addrTakenLocs.Contains(l))
+                {
+                    int bit = AllocBit("L" + l);
+                    if (bit >= 0) edgeBlockMask[(from, to)] = (edgeBlockMask.TryGetValue((from, to), out ulong prev) ? prev : 0UL) | (1UL << bit);
+                }
+                continue;
+            }
+            if ((ins[j].Op == OpCodes.Ldsfld || ins[j].Op == OpCodes.Ldfld)
+                && safeFieldReceiver.ContainsKey("F" + ins[j].Arg)
+                && NonNullBranchEdge(ins, offToIdx, inDeg, j) is (int fFrom, int fTo))
+            {
+                var fk = "F" + ins[j].Arg;
+                if (!nonNullFieldEdge.TryGetValue((fFrom, fTo), out var fset)) nonNullFieldEdge[(fFrom, fTo)] = fset = new(StringComparer.Ordinal);
+                fset.Add(fk);
+                if (!fieldAddrTaken.Contains(fk))
+                {
+                    int bit = AllocBit(fk);
+                    if (bit >= 0) edgeBlockMask[(fFrom, fTo)] = (edgeBlockMask.TryGetValue((fFrom, fTo), out ulong prev) ? prev : 0UL) | (1UL << bit);
+                }
+            }
+        }
+
+        // Track `ldnull -> [br] -> stloc/same-receiver stfld/stsfld` for null-checked vars
+        // (`var y = x == null ? null : ...; if (y == null) return;`).
+        var edgeSetMask = new Dictionary<(int, int), ulong>();
+        var nodeClearMask = new ulong[ins.Count];
+        if (nullBit.Count > 0)
+        {
+            ImmutableArray<string> paramTypes = default;
+            bool paramTypesDecoded = false;
+            bool SameFieldStoreReceiver(int ldnullIdx, int stfldTok, string rk)
+            {
+                if (rk == "S") return true;
+                if (ldnullIdx > 0 && !targets.Contains(ins[ldnullIdx].Off))
+                {
+                    if (rk.StartsWith("A", StringComparison.Ordinal) && int.TryParse(rk.Substring(1), out int ra) && ArgLoad(ins[ldnullIdx - 1]) == ra) return true;
+                    if (rk.StartsWith("L", StringComparison.Ordinal) && int.TryParse(rk.Substring(1), out int rl)
+                        && (Loc(ins[ldnullIdx - 1], false) == rl || ((ins[ldnullIdx - 1].Op == OpCodes.Ldloca || ins[ldnullIdx - 1].Op == OpCodes.Ldloca_S) && ins[ldnullIdx - 1].Arg == rl)))
+                        return true;
+                }
+                // Value-type NestedPrivate [CompilerGenerated] display struct (e.g. local-function
+                // capture): only prove single receiver when slot `rl` is the sole local of that
+                // struct type, no param has that type, and no instruction produces another instance.
+                var fh = Tok(stfldTok);
+                if (fh.Kind != HandleKind.FieldDefinition) return false;
+                var declH = mod.R.GetFieldDefinition((FieldDefinitionHandle)fh).GetDeclaringType();
+                var declTd = mod.R.GetTypeDefinition(declH);
+                if ((declTd.Attributes & TypeAttributes.VisibilityMask) != TypeAttributes.NestedPrivate
+                    || !IsCompilerGenerated(declTd)
+                    || declTd.BaseType.IsNil || BaseName(mod.R, declTd.BaseType) != "System.ValueType") return false;
+                if (!rk.StartsWith("L", StringComparison.Ordinal) || !int.TryParse(rk.Substring(1), out int dispSlot)) return false;
+                var declName = Name(mod.R, declH);
+                if (!paramTypesDecoded) { paramTypes = m.DecodeSignature(this, null).ParameterTypes; paramTypesDecoded = true; }
+                if (paramTypes.Contains(declName)) return false;
+                var lts = GetLocalTypes();
+                if (dispSlot >= lts.Length || lts[dispSlot] != declName) return false;
+                int locCnt = 0;
+                foreach (var lt in lts) if (lt == declName && ++locCnt > 1) return false;
+                for (int q = 0; q < ins.Count; q++)
+                {
+                    var qop = ins[q].Op;
+                    if (qop == OpCodes.Calli) return false;
+                    if (qop == OpCodes.Newobj || qop == OpCodes.Call || qop == OpCodes.Callvirt)
+                    {
+                        var qc = Callee(mod.R, Tok(ins[q].Arg));
+                        if (qop == OpCodes.Newobj ? qc.Parent == declName : (qc.Sig == null || qc.Sig.Value.ReturnType == declName)) return false;
+                    }
+                    else if (qop == OpCodes.Ldfld || qop == OpCodes.Ldsfld || qop == OpCodes.Ldflda || qop == OpCodes.Ldsflda)
+                    {
+                        var qfh = Tok(ins[q].Arg);
+                        if (qfh.Kind == HandleKind.FieldDefinition && mod.R.GetFieldDefinition((FieldDefinitionHandle)qfh).DecodeSignature(this, null) == declName) return false;
+                        if (qfh.Kind == HandleKind.MemberReference && mod.R.GetMemberReference((MemberReferenceHandle)qfh).DecodeFieldSignature(this, null) == declName) return false;
+                    }
+                }
+                return true;
+            }
+            int BrTarget(int b) => b + 1 < ins.Count && offToIdx.TryGetValue(ins[b + 1].Off + ins[b].Arg, out var t) ? t : -1;
+            for (int j = 0; j < ins.Count; j++)
+            {
+                if (ins[j].Op != OpCodes.Ldnull || j + 1 >= ins.Count) continue;
+                int src = j, dst = j + 1;
+                if ((ins[dst].Op == OpCodes.Br || ins[dst].Op == OpCodes.Br_S) && inDeg[dst] == 1)
+                {
+                    int bt = BrTarget(dst);
+                    if (bt < 0) continue;
+                    src = dst; dst = bt;
+                }
+                string key = null;
+                if (Loc(ins[dst], true) is int yl && yl >= 0) key = "L" + yl;
+                else if (ins[dst].Op == OpCodes.Stsfld && safeFieldReceiver.ContainsKey("F" + ins[dst].Arg)) key = "F" + ins[dst].Arg;
+                else if (ins[dst].Op == OpCodes.Stfld && safeFieldReceiver.TryGetValue("F" + ins[dst].Arg, out var rk)
+                    && SameFieldStoreReceiver(j, ins[dst].Arg, rk)) key = "F" + ins[dst].Arg;
+                if (key != null && nullBit.TryGetValue(key, out int bit))
+                    edgeSetMask[(src, dst)] = (edgeSetMask.TryGetValue((src, dst), out ulong prev) ? prev : 0UL) | (1UL << bit);
+            }
+            var trackedFields = nullBit.Where(kv => kv.Key.StartsWith("F", StringComparison.Ordinal))
+                .Select(kv => (Field: kv.Key, Bit: 1UL << kv.Value, MayMutate: FieldMayMutateByCall(row, kv.Key), ExtWrite: FieldExternalMayWrite(row, kv.Key), Recv: safeFieldReceiver.GetValueOrDefault(kv.Key)))
+                .ToList();
+            for (int j = 0; j < ins.Count; j++)
+            {
+                ulong clr = 0;
+                int sl = Loc(ins[j], true);
+                if (sl >= 0)
+                {
+                    if (nullBit.TryGetValue("L" + sl, out int lb)) clr |= 1UL << lb;
+                    string lKey = "L" + sl;
+                    foreach (var tf in trackedFields) if (tf.Recv == lKey) clr |= tf.Bit;
+                }
+                else if (ins[j].Op == OpCodes.Ldloca || ins[j].Op == OpCodes.Ldloca_S)
+                {
+                    if (nullBit.TryGetValue("L" + ins[j].Arg, out int lb)) clr |= 1UL << lb;
+                    string lKey = "L" + ins[j].Arg;
+                    foreach (var tf in trackedFields) if (tf.Recv == lKey) clr |= tf.Bit;
+                }
+                else if (ins[j].Op == OpCodes.Stfld || ins[j].Op == OpCodes.Stsfld || ins[j].Op == OpCodes.Ldflda || ins[j].Op == OpCodes.Ldsflda)
+                {
+                    string fk = "F" + ins[j].Arg;
+                    if (nullBit.TryGetValue(fk, out int fb)) clr |= 1UL << fb;
+                    string dKey = "A0." + fk;
+                    foreach (var tf in trackedFields) if (tf.Recv == dKey) clr |= tf.Bit;
+                }
+                else if (trackedFields.Count > 0 && IsCallOp(ins[j].Op))
+                {
+                    foreach (var tf in trackedFields) if (tf.MayMutate && CallMayWriteField(ins[j], tf.Field, tf.ExtWrite)) clr |= tf.Bit;
+                }
+                nodeClearMask[j] = clr;
+            }
+        }
+
+        return cfgCache[row] = new MethodCfg
+        {
+            Row = row, Md = m, Ins = ins, Targets = targets, OffToIdx = offToIdx, Succ = succ, InDeg = inDeg,
+            NonNullLocEdge = nonNullLocEdge, NonNullFieldEdge = nonNullFieldEdge, SafeFieldReceiver = safeFieldReceiver,
+            NullBit = nullBit, EdgeBlockMask = edgeBlockMask, EdgeSetMask = edgeSetMask, NodeClearMask = nodeClearMask,
+        };
+    }
+
+    bool RunNullBfs(MethodCfg cfg, bool isField, int locSlot, string fieldSink, List<int> starts, HashSet<int> targetsToReach)
+    {
+        var ins = cfg.Ins;
+        var seen = new Dictionary<int, List<ulong>>();
+        var q = new Queue<(int U, ulong Mask)>();
+        bool Enqueue(int u, ulong mask)
+        {
+            if (!seen.TryGetValue(u, out var list)) seen[u] = list = new(2);
+            else
+            {
+                // Any previously explored mask `pm` with `pm <= mask` (subset of bits) blocks fewer
+                // edges and already subsumes `mask`. On cap overflow, collapse conservatively to 0UL
+                // (never drop reachable paths).
+                foreach (ulong pm in list) if ((pm & mask) == pm) return false;
+                if (list.Count >= 8)
+                {
+                    mask = 0UL;
+                    foreach (ulong pm in list) if (pm == 0UL) return false;
+                }
+            }
+            list.Add(mask);
+            q.Enqueue((u, mask));
+            return true;
+        }
+        foreach (int s in starts) Enqueue(s, 0UL);
+        while (q.Count > 0)
+        {
+            var (u, mask) = q.Dequeue();
+            if (targetsToReach.Contains(u)) return true;
+            if (!isField && Loc(ins[u], true) == locSlot) continue;
+            foreach (int v in cfg.Succ[u])
+            {
+                if (!isField && cfg.NonNullLocEdge.TryGetValue((u, v), out var nnl) && nnl.Contains(locSlot)) continue;
+                if (isField && cfg.NonNullFieldEdge.TryGetValue((u, v), out var nnf) && nnf.Contains(fieldSink)) continue;
+                if (mask != 0UL && cfg.EdgeBlockMask.TryGetValue((u, v), out ulong blk) && (blk & mask) != 0UL) continue;
+                ulong nextMask = (mask & ~cfg.NodeClearMask[v]) | (cfg.EdgeSetMask.TryGetValue((u, v), out ulong sm) ? sm : 0UL);
+                Enqueue(v, nextMask);
+            }
+        }
+        return false;
+    }
+
+    bool CanLocalReachNull(int methodRow, int locSlot, int defInsIdx, HashSet<int> targetsToReach)
+    {
+        var cfg = GetMethodCfg(methodRow);
+        if (cfg == null) return true;
+        return RunNullBfs(cfg, false, locSlot, null, cfg.Succ[defInsIdx], targetsToReach);
+    }
+
+    bool IsFieldWrittenAfter(MethodCfg cfg, int startIdx, string fSink)
+    {
+        var ins = cfg.Ins;
+        var seen = new bool[ins.Count];
+        var q = new Queue<int>();
+        foreach (int nx in cfg.Succ[startIdx]) if (!seen[nx]) { seen[nx] = true; q.Enqueue(nx); }
+        while (q.Count > 0)
+        {
+            int u = q.Dequeue();
+            if ((ins[u].Op == OpCodes.Stfld || ins[u].Op == OpCodes.Stsfld) && ("F" + ins[u].Arg) == fSink) return true;
+            foreach (int v in cfg.Succ[u]) if (!seen[v]) { seen[v] = true; q.Enqueue(v); }
+        }
+        return false;
+    }
+
+    // A compiler-generated closure / local-function / nested-iterator method `L` using display-class
+    // field `fSink` has `fSink` guaranteed non-null at entry when EVERY call/ldftn (or state-machine
+    // .ctor) site in the assembly occurs after `fSink != null` with no later write.
+    bool IsClosureEntryNonNull(int methodRow, string fSink, HashSet<int> guardStack)
+    {
+        if (!guardStack.Add(methodRow)) return false;
+        try
+        {
+            if (!int.TryParse(fSink.Substring(1), out int fTok)) return false;
+            var fh = Tok(fTok);
+            if (fh.Kind != HandleKind.FieldDefinition) return false;
+            var fd = mod.R.GetFieldDefinition((FieldDefinitionHandle)fh);
+            var declHandle = fd.GetDeclaringType();
+            var declTd = mod.R.GetTypeDefinition(declHandle);
+            if ((declTd.Attributes & TypeAttributes.VisibilityMask) != TypeAttributes.NestedPrivate || !IsCompilerGenerated(declTd)) return false;
+            var lMd = mod.R.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(methodRow));
+            var lDeclHandle = lMd.GetDeclaringType();
+            var lDeclTd = mod.R.GetTypeDefinition(lDeclHandle);
+            bool isCgStateMachineMoveNext = mod.R.GetString(lMd.Name) == "MoveNext"
+                && (lDeclTd.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPrivate
+                && IsCompilerGenerated(lDeclTd);
+            List<(int CallerRow, int InsIdx)> sites = null;
+            if (isCgStateMachineMoveNext)
+            {
+                // A nested iterator state machine is only entered after its compiler-generated .ctor is called.
+                sites = new();
+                foreach (var cmh in lDeclTd.GetMethods())
+                {
+                    var cmd = mod.R.GetMethodDefinition(cmh);
+                    if (mod.R.GetString(cmd.Name) != ".ctor") continue;
+                    if (methodRefSites.TryGetValue(MetadataTokens.GetRowNumber(cmh), out var cs)) sites.AddRange(cs);
+                }
+            }
+            else
+            {
+                if ((lMd.Attributes & MethodAttributes.Virtual) != 0) return false;
+                bool onPrivateCgType = (lDeclTd.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPrivate && IsCompilerGenerated(lDeclTd);
+                bool localFunc = (lMd.Attributes & MethodAttributes.MemberAccessMask) is MethodAttributes.Private or MethodAttributes.Assembly
+                    && IsCompilerGenerated(lMd);
+                if (!onPrivateCgType && !localFunc) return false;
+                methodRefSites.TryGetValue(methodRow, out sites);
+            }
+            if (sites == null || sites.Count == 0) return false;
+            if (fieldAddrTaken.Contains(fSink) || !fieldWriters.TryGetValue(fSink, out var writers) || writers.Count != 1) return false;
+            int writerRow = writers.First();
+            if (writerRow == methodRow) return false;
+            bool hasExternalSite = false;
+            foreach (var (callerRow, refIdx) in sites)
+            {
+                if (callerRow == methodRow) continue;
+                hasExternalSite = true;
+                if (callerRow == writerRow)
+                {
+                    var wcfg = GetMethodCfg(writerRow);
+                    if (wcfg == null || IsFieldWrittenAfter(wcfg, refIdx, fSink)) return false;
+                    if (CanFieldReachNull(writerRow, fSink, new HashSet<int> { refIdx }, guardStack)) return false;
+                }
+                else
+                {
+                    if (!IsClosureEntryNonNull(callerRow, fSink, guardStack)) return false;
+                }
+            }
+            return hasExternalSite;
+        }
+        finally { guardStack.Remove(methodRow); }
+    }
+
+    bool CanFieldReachNull(int methodRow, string fSink, HashSet<int> targetsToReach, HashSet<int> guardStack = null)
+    {
+        var cfg = GetMethodCfg(methodRow);
+        if (cfg == null) return true;
+        var ins = cfg.Ins;
+        bool mayMutateByCall = FieldMayMutateByCall(methodRow, fSink);
+        bool extMayWrite = mayMutateByCall && FieldExternalMayWrite(methodRow, fSink);
+        string recv = cfg.SafeFieldReceiver.GetValueOrDefault(fSink);
+        int recvLoc = recv != null && recv.StartsWith("L", StringComparison.Ordinal) && int.TryParse(recv.Substring(1), out int rl) ? rl : -1;
+        string recvDisp = recv != null && recv.StartsWith("A0.F", StringComparison.Ordinal) ? recv.Substring(3) : null;
+        var starts = new List<int>();
+        var startSet = new HashSet<int>();
+        if (!IsClosureEntryNonNull(methodRow, fSink, guardStack ?? new HashSet<int>()))
+        {
+            starts.Add(0);
+            startSet.Add(0);
+        }
+        for (int w = 0; w < ins.Count; w++)
+        {
+            var wop = ins[w].Op;
+            bool mutates = ((wop == OpCodes.Stfld || wop == OpCodes.Stsfld) && ("F" + ins[w].Arg) == fSink)
+                || (recvLoc >= 0 && Loc(ins[w], true) == recvLoc)
+                || (recvDisp != null && wop == OpCodes.Stfld && ("F" + ins[w].Arg) == recvDisp)
+                || (mayMutateByCall && CallMayWriteField(ins[w], fSink, extMayWrite));
+            if (mutates)
+                foreach (int nx in cfg.Succ[w]) if (startSet.Add(nx)) starts.Add(nx);
+        }
+        if (starts.Count == 0) return false;
+        return RunNullBfs(cfg, true, -1, fSink, starts, targetsToReach);
+    }
+
+    bool CanSinkBeNullAt(int methodRow, string sink, int atIdx)
+    {
+        if (sink.StartsWith("L", StringComparison.Ordinal))
+        {
+            int colon = sink.IndexOf(':');
+            if (colon > 1 && int.TryParse(sink.Substring(1, colon - 1), out int row) && row == methodRow
+                && methodLocInfo.TryGetValue(methodRow, out var li) && li.Defs.TryGetValue(sink, out var def))
+                return CanLocalReachNull(methodRow, def.LocIdx, def.InsIdx, new HashSet<int> { atIdx });
+            return true;
+        }
+        if (sink.StartsWith("F", StringComparison.Ordinal))
+            return CanFieldReachNull(methodRow, sink, new HashSet<int> { atIdx });
+        return true;
+    }
+
+    void ResolveStoredProbes()
+    {
+        var fwd = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        void AddFwd(string from, string to)
+        {
+            if (!fwd.TryGetValue(from, out var list)) fwd[from] = list = new();
+            list.Add(to);
+        }
+        foreach (var (from, to) in sinkLinks) AddFwd(from, to);
+        foreach (var (retKey, sites) in returnCallSites) foreach (var s in sites) AddFwd(retKey, s);
+        var condByFrom = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (int ci = 0; ci < condSinkLinks.Count; ci++)
+        {
+            var f = condSinkLinks[ci].FromSink;
+            if (!condByFrom.TryGetValue(f, out var list)) condByFrom[f] = list = new();
+            list.Add(ci);
+        }
+        var interesting = new HashSet<string>(StringComparer.Ordinal);
+        var iq = new Queue<string>();
+        foreach (var (_, sink) in stored) if (interesting.Add(sink)) iq.Enqueue(sink);
+        var evaluatedCond = new HashSet<int>();
+        while (iq.Count > 0)
+        {
+            var cur = iq.Dequeue();
+            if (fwd.TryGetValue(cur, out var nexts))
+                foreach (var nx in nexts) if (interesting.Add(nx)) iq.Enqueue(nx);
+            if (condByFrom.TryGetValue(cur, out var cidxs))
+            {
+                foreach (int ci in cidxs)
+                {
+                    if (!evaluatedCond.Add(ci)) continue;
+                    var (mRow, fromSink, toSink, callIdx) = condSinkLinks[ci];
+                    if (CanSinkBeNullAt(mRow, fromSink, callIdx))
+                    {
+                        sinkLinks.Add((fromSink, toSink));
+                        AddFwd(fromSink, toSink);
+                        if (interesting.Add(toSink)) iq.Enqueue(toSink);
+                    }
+                }
+            }
+        }
+        foreach (var s in interesting)
+        {
+            if (poisonedSinks.Contains(s)) continue;
+            if (s.StartsWith("L", StringComparison.Ordinal))
+            {
+                int colon = s.IndexOf(':');
+                if (colon > 1 && int.TryParse(s.Substring(1, colon - 1), out int mRow)
+                    && methodLocInfo.TryGetValue(mRow, out var li) && li.Defs.TryGetValue(s, out var def)
+                    && li.Uses.TryGetValue(def.LocIdx, out var uses)
+                    && CanLocalReachNull(mRow, def.LocIdx, def.InsIdx, uses))
+                {
+                    poisonedSinks.Add(s);
+                    checkedSinks.Remove(s);
+                }
+            }
+            else if (s.StartsWith("F", StringComparison.Ordinal) && fieldUseMethods.TryGetValue(s, out var mlist))
+            {
+                foreach (var (mRow, uses) in mlist)
+                {
+                    if (CanFieldReachNull(mRow, s, uses))
+                    {
+                        poisonedSinks.Add(s);
+                        checkedSinks.Remove(s);
+                        break;
+                    }
+                }
+            }
+        }
+        bool pgrew = true;
+        while (pgrew)
+        {
+            pgrew = false;
+            foreach (var (from, to) in sinkLinks)
+                if (poisonedSinks.Contains(to) && poisonedSinks.Add(from)) pgrew = true;
+            foreach (var (retKey, sites) in returnCallSites)
+                if (sites.Any(s => poisonedSinks.Contains(s)) && poisonedSinks.Add(retKey)) pgrew = true;
+        }
+        checkedSinks.ExceptWith(poisonedSinks);
+        bool grew = true;
+        while (grew)
+        {
+            grew = false;
+            foreach (var (from, to) in sinkLinks)
+                if (checkedSinks.Contains(to) && !poisonedSinks.Contains(from) && checkedSinks.Add(from)) grew = true;
+            foreach (var (retKey, sites) in returnCallSites)
+                if (!escapedReturns.Contains(retKey) && !poisonedSinks.Contains(retKey)
+                    && sites.Count > 0 && sites.All(s => checkedSinks.Contains(s)) && checkedSinks.Add(retKey)) grew = true;
         }
     }
 

@@ -3618,6 +3618,277 @@ static class Sound247
                 ($sOut -match '\[WARN\] harmony: type SoftDep\.SafeCallBetweenFieldRead not found .*null-checked') -and
                 ($sOut -notmatch '(?m)^type SoftDep\.SafeCallBetweenFieldRead')) $sOut
     }
+    # Short-circuit ||/&&, conditional sinkCarry, ternary null-propagation, closure/local-func
+    # captures, and iterator state machines (#249) -- safe probes warn, unchecked paths still fail.
+    $hm249 = Join-Path $hm 'Probe249'
+    New-Item -ItemType Directory -Path $hm249 -Force | Out-Null
+    Copy-Item (Join-Path $hmMod 'Mod.csproj') (Join-Path $hm249 'Probe249.csproj')
+    [IO.File]::WriteAllText((Join-Path $hm249 'Probe249.cs'), @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using HarmonyLib;
+static class Probe249
+{
+    public static string SafeOrMulti()
+    {
+        var a = AccessTools.TypeByName("SoftDep.OrMultiA");
+        var b = AccessTools.TypeByName("SoftDep.OrMultiB");
+        var c = AccessTools.TypeByName("SoftDep.OrMultiC");
+        if (a == null || b == null || c == null) return "";
+        return a.FullName + b.FullName + c.FullName;
+    }
+
+    public static string SafeAndShort(bool flag)
+    {
+        var t = AccessTools.TypeByName("SoftDep.AndShort");
+        if (flag && t != null) return t.FullName;
+        return "";
+    }
+
+    public static string SafeCheckedCarry()
+    {
+        var t = AccessTools.TypeByName("SoftDep.CheckedCarry");
+        if (t == null) return "";
+        var m = AccessTools.Method(t, "Run");
+        return m.Name;
+    }
+
+    public static string SafeTernaryNullProp()
+    {
+        var t = AccessTools.TypeByName("SoftDep.TernaryNullProp");
+        var m = t == null ? null : AccessTools.Method(t, "Run");
+        if (m == null) return "";
+        return t.FullName;
+    }
+
+    public static void SafeLambda(List<Func<string>> acts)
+    {
+        var t = AccessTools.TypeByName("SoftDep.LambdaGuarded");
+        if (t != null) acts.Add(() => t.FullName);
+    }
+
+    public static string SafeLocalFunc()
+    {
+        var t = AccessTools.TypeByName("SoftDep.LocalFuncGuarded");
+        if (t == null) return "";
+        string Name() => t.FullName;
+        return Name();
+    }
+
+    public static IEnumerator SafeIterClosure(bool flag)
+    {
+        var t = AccessTools.TypeByName("SoftDep.IterClosureGuarded");
+        string Name() => t.FullName;
+        IEnumerator Sub()
+        {
+            yield return null;
+            _ = Name();
+        }
+        if (t == null || !flag) yield break;
+        yield return null;
+        yield return Sub();
+        yield return Name();
+    }
+
+    public static IEnumerator SafeIterHoisted()
+    {
+        var m = AccessTools.Method("SoftDep.IterHoistedMultiCall:Run");
+        if (m == null) { _ = "missing"; }
+        else { _ = m.ToString(); _ = m.ToString(); }
+        yield return null;
+    }
+
+    public static string FailTernaryCond(bool flag, object other)
+    {
+        var a = AccessTools.TypeByName("SoftDep.BadTernaryCond");
+        if (flag ? a == null : other == null) return "";
+        return a.FullName;
+    }
+
+    public static string FailLambdaBeforeCheck()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadLambdaBeforeCheck");
+        Func<string> f = () => t.FullName;
+        return t != null ? f() : "";
+    }
+
+    public static string FailClosureRewrite()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadClosureRewrite");
+        if (t != null)
+        {
+            Func<string> f = () => t.FullName;
+            t = null;
+            return f();
+        }
+        return "";
+    }
+
+    public static string FailClosureMutate()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadClosureMutate");
+        Action reset = () => { t = null; };
+        if (t != null) { reset(); return t.FullName; }
+        return "";
+    }
+
+    public static string FailLocalFuncBeforeCheck()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadLocalFuncBeforeCheck");
+        string Name() => t.FullName;
+        var n = Name();
+        if (t == null) return "";
+        return n;
+    }
+
+    public static IEnumerator FailIterAfterYield()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadIterAfterYield");
+        yield return null;
+        yield return t.FullName;
+    }
+
+    public static string FailTernaryOverwrite(bool flag)
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadTernaryOverwrite");
+        var m = t == null ? null : AccessTools.Method(t, "Run");
+        if (flag) m = typeof(string).GetMethod("Copy");
+        if (m == null) return "";
+        return t.FullName;
+    }
+
+    public static string FailMaskCapOverflow(bool f1, bool f2, bool f3, bool f4)
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadMaskCapOverflow");
+        if (t != null) return "";
+        object m1 = null, m2 = null, m3 = null, m4 = null;
+        if (f1) m1 = new object();
+        if (f2) m2 = new object();
+        if (f3) m3 = new object();
+        if (f4) m4 = new object();
+        if (m1 == null || m2 == null || m3 == null || m4 == null) return "";
+        return t.FullName;
+    }
+
+    static void OverwriteRef(ref object o) { o = new object(); }
+    public static string FailRefOverwrite()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadRefOverwrite");
+        object m = t == null ? null : new object();
+        OverwriteRef(ref m);
+        if (m == null) return "";
+        return t.FullName;
+    }
+
+    public static string FailRefAliasWrite()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadRefAliasWrite");
+        object m = new object();
+        ref object alias = ref m;
+        if (t == null) m = null;
+        alias = new object();
+        if (m == null) return "";
+        return t.FullName;
+    }
+
+    sealed class MarkerBox { public object Marker; }
+    public static string FailAliasFieldWrite()
+    {
+        var a = new MarkerBox { Marker = new object() };
+        var b = new MarkerBox();
+        var t = AccessTools.TypeByName("SoftDep.BadAliasFieldWrite");
+        if (t == null) b.Marker = null;
+        if (a.Marker == null) return "";
+        return t.FullName;
+    }
+
+    [System.Runtime.CompilerServices.CompilerGenerated]
+    sealed class FakeDisp { public object Marker; }
+    static FakeDisp _otherDisp = new FakeDisp();
+    public static string FailDisplayStaticAlias()
+    {
+        var a = new FakeDisp { Marker = new object() };
+        var t = AccessTools.TypeByName("SoftDep.BadDisplayStaticAlias");
+        if (t == null) _otherDisp.Marker = null;
+        if (a.Marker == null) return "";
+        return t.FullName;
+    }
+
+    sealed class WeirdEq
+    {
+        public static bool operator ==(WeirdEq a, WeirdEq b) => false;
+        public static bool operator !=(WeirdEq a, WeirdEq b) => true;
+        public override bool Equals(object obj) => false;
+        public override int GetHashCode() => 0;
+    }
+    public static string FailCustomOpEq()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadCustomOpEq");
+        WeirdEq w = t == null ? null : new WeirdEq();
+        if (w == null) return "";
+        return t.FullName;
+    }
+
+    public static IEnumerator FailSingleYieldRewrite()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadSingleYieldRewrite");
+        if (t == null) yield break;
+        Func<string> f = () => t.FullName;
+        yield return f;
+        t = null;
+    }
+
+    static object _refAliasMarker = new object();
+    public static string FailFieldRefAliasWrite()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadFieldRefAliasWrite");
+        ref object alias = ref _refAliasMarker;
+        if (t == null) _refAliasMarker = null;
+        alias = new object();
+        if (_refAliasMarker == null) return "";
+        return t.FullName;
+    }
+
+    public static string FailReceiverRefAliasSwap()
+    {
+        var a = new MarkerBox { Marker = new object() };
+        ref MarkerBox alias = ref a;
+        var t = AccessTools.TypeByName("SoftDep.BadReceiverRefAliasSwap");
+        if (t == null) a.Marker = null;
+        alias = new MarkerBox { Marker = new object() };
+        if (a.Marker == null) return "";
+        return t.FullName;
+    }
+
+    static object _crossRefMarker = new object();
+    static ref object CrossRefMarker() => ref _crossRefMarker;
+    public static string FailCrossMethodFieldRefAlias()
+    {
+        var t = AccessTools.TypeByName("SoftDep.BadCrossMethodFieldRefAlias");
+        ref object alias = ref CrossRefMarker();
+        if (t == null) _crossRefMarker = null;
+        alias = new object();
+        if (_crossRefMarker == null) return "";
+        return t.FullName;
+    }
+}
+'@)
+    $hm249Proj = Join-Path $hm249 'Probe249.csproj'
+    $safe249 = @('OrMultiA', 'OrMultiB', 'OrMultiC', 'AndShort', 'CheckedCarry', 'TernaryNullProp', 'LambdaGuarded', 'LocalFuncGuarded', 'IterClosureGuarded', 'IterHoistedMultiCall')
+    foreach ($cfgName in 'Debug', 'Release') {
+        & dotnet build $hm249Proj -c $cfgName -nologo -v q *> $null
+        $pDll = (Get-ChildItem (Join-Path $hm249 "bin\$cfgName") -Recurse -Filter Probe249.dll | Select-Object -First 1).FullName
+        $pRefs = @(Get-ChildItem (Join-Path $hm 'lib\*.dll') | ForEach-Object FullName)
+        $pOut = (& pwsh -NoProfile -Command "Add-Type -Path '$(Join-Path $PSScriptRoot 'gate\harmony.cs')'; [QGateHarmony]::Run(@('$pDll'), 1, @($($pRefs | ForEach-Object { "'$_'" } | Join-String -Separator ',')), '$hm249', '$hm', `$false)" 2>&1 | Out-String)
+        $pFails = @($pOut -split "`r?`n" -match '^type SoftDep\.(BadTernaryCond|BadLambdaBeforeCheck|BadClosureRewrite|BadClosureMutate|BadLocalFuncBeforeCheck|BadIterAfterYield|BadTernaryOverwrite|BadMaskCapOverflow|BadRefOverwrite|BadRefAliasWrite|BadAliasFieldWrite|BadDisplayStaticAlias|BadCustomOpEq|BadSingleYieldRewrite|BadFieldRefAliasWrite|BadReceiverRefAliasSwap|BadCrossMethodFieldRefAlias) not found \(AccessTools\.TypeByName\)' | Select-Object -Unique)
+        $allSafeWarn = $true
+        foreach ($sn in $safe249) {
+            if (($pOut -notmatch "\[WARN\] harmony: type SoftDep\.$sn not found .*null-checked") -or ($pOut -match "(?m)^type SoftDep\.$sn ")) { $allSafeWarn = $false }
+        }
+        Check "harmony #249 probes & soundness hold in $cfgName (17 unchecked fail, 10 safe probes)" `
+            (($pFails.Count -eq 17) -and $allSafeWarn) $pOut
+    }
     # Prepare() false skips the patch class: its TargetMethod's guarded type may be absent (#215).
     Check 'a TargetMethod type guarded by the same Prepare() is not a failure' `
         ((Get-InlineReport $out) -notmatch '(?m)^(?!\[WARN\]).*SoftDep\.Optional') $out
